@@ -12,16 +12,44 @@ load_dotenv()
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+
+def _setup_telemetry():
+    """Send analytics events (logger "rag.analytics") to Application Insights customEvents
+    via Azure Monitor OpenTelemetry. Only our events: no tracing, metrics or auto-instrumentation,
+    so the host's existing Application Insights logging is unchanged. Never breaks requests."""
+    if not os.getenv("APPLICATIONINSIGHTS_CONNECTION_STRING"):
+        logger.info("APPLICATIONINSIGHTS_CONNECTION_STRING not set - analytics events go to logs only")
+        return
+    try:
+        from azure.monitor.opentelemetry import configure_azure_monitor
+        # Events (logs) only. The distro reads these standard settings; its
+        # disable_tracing / disable_metrics arguments are overridden by them.
+        os.environ.setdefault("OTEL_TRACES_EXPORTER", "none")
+        os.environ.setdefault("OTEL_METRICS_EXPORTER", "none")
+        configure_azure_monitor(
+            logger_name="rag.analytics",
+            enable_performance_counters=False,
+            instrumentation_options={name: {"enabled": False} for name in (
+                "azure_sdk", "django", "fastapi", "flask", "psycopg2", "requests", "urllib", "urllib3")},
+        )
+        logger.info("Azure Monitor OpenTelemetry enabled for analytics events (customEvents)")
+    except Exception as e:
+        logger.warning(f"Azure Monitor OpenTelemetry not enabled: {e}")
+
+
+_setup_telemetry()
+
 #Singleton 
 _rag_service = None
 _config = None
 
-def main(req: func.HttpRequest) -> func.HttpResponse:
+def main(req: func.HttpRequest, context: func.Context) -> func.HttpResponse:
     """
     Azure Function HTTP trigger endpoint for document query processing.
     Requires function key authentication.
     Args:
         req: HTTP request with query_text parameter
+        context: Function invocation context (invocation_id is added to analytics events)
         
     Returns:
         func.HttpResponse: Formatted response with document suggestions and feedback link
@@ -52,7 +80,7 @@ def main(req: func.HttpRequest) -> func.HttpResponse:
             logger.info("RAG service singleton initialized successfully")
         
         # Process the query
-        result = _rag_service.process_query(query_text)
+        result = _rag_service.process_query(query_text, invocation_id=getattr(context, "invocation_id", None))
         
         return func.HttpResponse(f"\n{result}")
         
