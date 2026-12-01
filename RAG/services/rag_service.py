@@ -44,17 +44,19 @@ class RAGService:
         self.chromadb_client = ChromaDBClient(config)
         self.document_index = create_document_index(config, self.chromadb_client, self.openai_client)
 
-    def process_query(self, query_text: str) -> str:
+    def process_query(self, query_text: str, invocation_id: str = None) -> str:
         """
         Process a user query and return formatted response with document links.
         Args:
             query_text: User's query
+            invocation_id: Azure Functions invocation id (joins rag_query to the requests table)
         Returns:
             str: Formatted response with document suggestions and links
         """
         logger.info(f"Processing query: {query_text[:100]}...")
         # One analytics event per request: what happened, how many, how long.
-        event = {"request_id": uuid.uuid4().hex, "query_chars": len(query_text), "route": "rag"}
+        event = {"request_id": uuid.uuid4().hex, "invocation_id": invocation_id,
+                 "query_text": query_text[:100], "query_chars": len(query_text), "route": "rag"}
         timings: Dict[str, int] = {}
         event["timings_ms"] = timings
         t_total = time.perf_counter()
@@ -98,7 +100,8 @@ class RAGService:
         except Exception as e:
             logger.error(f"Error in process_query: {str(e)}", exc_info=True)
             event["route"] = "error"
-            log_event("rag_error", request_id=event["request_id"], stage=stage, error=type(e).__name__)
+            log_event("rag_error", request_id=event["request_id"], invocation_id=invocation_id,
+                      stage=stage, error=type(e).__name__)
             raise
         finally:
             timings["total"] = _ms(t_total)
