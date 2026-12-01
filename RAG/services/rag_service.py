@@ -35,13 +35,17 @@ class RAGService:
         logger.info(f"Processing query: {query_text[:100]}...")
         
         try:
-            # Expand acronyms in query (reloads the glossary first if the file changed)
+            # Abbreviations are hints, not facts: the question is never rewritten
+            # (reloads the glossary first if the file changed)
             self.glossary_manager.reload_if_changed()
-            expanded_query, glossary_keys = self.glossary_manager.expand_acronyms(query_text)
-            logger.debug(f"Expanded query: {expanded_query}")
+            glossary_keys = self.glossary_manager.find_acronyms(query_text)
+            search_query = self.glossary_manager.search_text(
+                query_text, glossary_keys, self.config.glossary_in_search
+            )
+            logger.debug(f"Search query: {search_query}")
             
             # Generate embedding for query
-            query_embedding = self.openai_client.generate_embedding(expanded_query)
+            query_embedding = self.openai_client.generate_embedding(search_query)
             
             # Search for relevant documents
             docs = self._search_documents(query_embedding)
@@ -50,7 +54,7 @@ class RAGService:
                 return "No relevant documents found."
             
             # Generate response
-            response_text = self._generate_response(docs, expanded_query, glossary_keys)
+            response_text = self._generate_response(docs, query_text, glossary_keys)
             
             # Build metadata lookup for document linker
             doc_metadata = {}
@@ -114,8 +118,8 @@ class RAGService:
         
         Args:
             docs: List of document dictionaries
-            query: Expanded user query
-            glossary_keys: Glossary entries matched in the query (only these go in the prompt)
+            query: User query as typed
+            glossary_keys: Glossary entries matched in the query (only these go in the prompt, as possible meanings)
         Returns:
             str: Generated response text
         """
