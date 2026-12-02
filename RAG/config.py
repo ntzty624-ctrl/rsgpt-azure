@@ -44,6 +44,8 @@ class Config:
         self.chromadb_token = os.getenv("CHROMADB_TOKEN", "")
         self.base_dir = os.path.dirname(os.path.abspath(__file__))
         self.glossary_in_search = os.getenv("GLOSSARY_IN_SEARCH", "hint").strip().lower()
+        # Question text in analytics: "full" (up to 2000 chars) or anything else = first 100 chars
+        self.log_query_text = os.getenv("LOG_QUERY_TEXT", "short").strip().lower()
         
         # Mount path configuration - uses /mnt/fileshare from Azure file share mount
         self.mount_path = "/mnt/fileshare"

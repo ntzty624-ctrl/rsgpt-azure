@@ -40,7 +40,7 @@ class ChromaDBClient:
             query_embeddings=[query_embedding],
             n_results=n_results,
             where=where,
-            include=["metadatas", "documents"]
+            include=["metadatas", "documents", "distances"]
         )
         
         return results

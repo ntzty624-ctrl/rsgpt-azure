@@ -41,7 +41,8 @@ class RAGService:
         """
         logger.info(f"Processing query: {query_text[:100]}...")
         # One analytics event per request: what happened, how many, how long.
-        event = {"request_id": uuid.uuid4().hex, "query_chars": len(query_text), "route": "rag"}
+        event = {"request_id": uuid.uuid4().hex, "query_chars": len(query_text), "route": "rag",
+                 "query_text": self._loggable_text(query_text)}
         timings: Dict[str, int] = {}
         event["timings_ms"] = timings
         t_total = time.perf_counter()
@@ -59,10 +60,13 @@ class RAGService:
             timings["glossary"] = _ms(t)
             event["glossary_mode"] = self.config.glossary_in_search
             event["glossary_matched"] = len(glossary_keys)
+            event["glossary_keys"] = glossary_keys
             event["glossary_meanings"] = sum(
                 len(self.glossary_manager.glossary_dict.get(k, [])) for k in glossary_keys
             )
             logger.debug(f"Search query: {search_query}")
+            if search_query != query_text:
+                event["search_query"] = self._loggable_text(search_query)
             
             # Generate embedding for query
             stage = "embed"
@@ -77,6 +81,7 @@ class RAGService:
             timings["search_total"] = _ms(t)
             event["chunks_retrieved"] = len(docs)
             event["docs_in_context"] = len({d["metadata"].get("source") for d in docs})
+            event["results"] = self._results_summary(docs)
             
             if not docs:
                 event["route"] = "no_results"
@@ -111,6 +116,31 @@ class RAGService:
             timings["total"] = _ms(t_total)
             log_event("rag_query", **event)
     
+    def _loggable_text(self, text: str) -> str:
+        """Question text for analytics: full (max 2000 chars) when LOG_QUERY_TEXT=full, else first 100."""
+        return text[:2000] if self.config.log_query_text == "full" else text[:100]
+
+    @staticmethod
+    def _results_summary(docs: List[Dict[str, Any]], limit: int = 20) -> List[Dict[str, Any]]:
+        """What the database search returned, one entry per document in rank order:
+        document number, file name, pages hit, chunk count and best (lowest) distance."""
+        by_doc: Dict[str, Dict[str, Any]] = {}
+        for d in docs:
+            meta = d["metadata"]
+            key = meta.get("source", "Unknown")
+            entry = by_doc.setdefault(key, {
+                "doc": meta.get("document_number", ""), "file": key,
+                "pages": [], "chunks": 0, "best_distance": None,
+            })
+            entry["chunks"] += 1
+            page = meta.get("page_label", meta.get("page"))
+            if page is not None and page not in entry["pages"]:
+                entry["pages"].append(page)
+            dist = d.get("distance")
+            if dist is not None and (entry["best_distance"] is None or dist < entry["best_distance"]):
+                entry["best_distance"] = round(dist, 4)
+        return list(by_doc.values())[:limit]
+
     def _search_documents(self, query_embedding: List[float], timings: Dict[str, int] = None) -> List[Dict[str, Any]]:
         """
         Args:
@@ -131,6 +161,7 @@ class RAGService:
             timings["semantic_search"] = _ms(t)
 
         docs = []
+        distances = (results.get("distances") or [[]])[0]
         if results.get("documents"):
             for i, doc_text in enumerate(results["documents"][0]):
                 metadata = results["metadatas"][0][i]
@@ -146,7 +177,8 @@ class RAGService:
                 
                 docs.append({
                     "page_content": doc_text,
-                    "metadata": metadata
+                    "metadata": metadata,
+                    "distance": distances[i] if i < len(distances) else None,
                 })
 
                 if len(docs) >= self.config.n_results:
