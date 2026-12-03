@@ -133,6 +133,30 @@ class RAGService:
             detail["route"] = event["route"]
             log_event("rag_query_detail", **detail)
     
+    def warm_up(self) -> Dict[str, Any]:
+        """Keep-warm: exercise the same path as a real search (glossary check, one embedding,
+        one 1-result ChromaDB query) so connections stay open and ChromaDB keeps its index loaded.
+        Never raises; returns {"ok", "timings_ms", "error"} for the keep_warm event."""
+        timings: Dict[str, int] = {}
+        t_total = time.perf_counter()
+        stage = "glossary"
+        try:
+            self.glossary_manager.reload_if_changed()
+            stage = "embed"
+            t = time.perf_counter()
+            embedding = self.openai_client.generate_embedding("keep warm")
+            timings["embed"] = _ms(t)
+            stage = "search"
+            t = time.perf_counter()
+            self.chromadb_client.query_collection(embedding, n_results=1)
+            timings["search"] = _ms(t)
+            return {"ok": True, "timings_ms": timings}
+        except Exception as e:
+            logger.warning(f"Keep-warm failed at {stage}: {e}", exc_info=True)
+            return {"ok": False, "stage": stage, "error": type(e).__name__, "timings_ms": timings}
+        finally:
+            timings["total"] = _ms(t_total)
+
     def _loggable_text(self, text: str) -> str:
         """Question text for analytics: full (max 2000 chars) when LOG_QUERY_TEXT=full, else first 100."""
         return text[:2000] if self.config.log_query_text == "full" else text[:100]

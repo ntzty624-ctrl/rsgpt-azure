@@ -16,6 +16,31 @@ logger = logging.getLogger(__name__)
 _rag_service = None
 _config = None
 
+
+def get_service() -> RAGService:
+    """The shared RAG service, created on first use and kept for the life of the instance.
+    Also used by the KeepWarm timer function (same worker process)."""
+    global _rag_service, _config
+
+    if _config is None:
+        logger.info("Initializing Config singleton")
+        _config = Config()
+        logger.info("Config singleton initialized successfully")
+
+    if _rag_service is None:
+        logger.info("Initializing RAG service singleton")
+        _rag_service = RAGService(_config)
+        logger.info("RAG service singleton initialized successfully")
+
+    return _rag_service
+
+
+def reset_service() -> None:
+    """Drop the singletons so the next call rebuilds them (used after errors)."""
+    global _rag_service, _config
+    _rag_service = None
+    _config = None
+
 def main(req: func.HttpRequest) -> func.HttpResponse:
     """
     Azure Function HTTP trigger endpoint for document query processing.
@@ -38,21 +63,8 @@ def main(req: func.HttpRequest) -> func.HttpResponse:
                 status_code=400
             )
         
-        # Initialize service and process query
-        global _rag_service, _config
-        
-        if _config is None:
-            logger.info("Initializing Config singleton")
-            _config = Config()
-            logger.info("Config singleton initialized successfully")
-        
-        if _rag_service is None:
-            logger.info("Initializing RAG service singleton")
-            _rag_service = RAGService(_config)
-            logger.info("RAG service singleton initialized successfully")
-        
-        # Process the query
-        result = _rag_service.process_query(query_text)
+        # Process the query (service is created on first use, then kept in memory)
+        result = get_service().process_query(query_text)
         
         return func.HttpResponse(f"\n{result}")
         
@@ -61,8 +73,7 @@ def main(req: func.HttpRequest) -> func.HttpResponse:
         logger.warning("Error detected - resetting singletons for next request")
         
         # Reset singletons on error to allow recovery
-        _rag_service = None
-        _config = None
+        reset_service()
         
         return func.HttpResponse(
             f"An error occurred while processing your request: {str(e)}",
