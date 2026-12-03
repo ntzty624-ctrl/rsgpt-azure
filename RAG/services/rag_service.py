@@ -43,9 +43,11 @@ class RAGService:
             str: Formatted response with document suggestions and links
         """
         logger.info(f"Processing query: {query_text[:100]}...")
-        # One analytics event per request: what happened, how many, how long.
-        event = {"request_id": uuid.uuid4().hex, "query_chars": len(query_text), "route": "rag",
-                 "query_text": self._loggable_text(query_text)}
+        # Two analytics events per request, joined by request_id:
+        #   rag_query        - short metrics: what happened, how many, how long
+        #   rag_query_detail - what was asked, how it was interpreted, what the database returned
+        event = {"request_id": uuid.uuid4().hex, "query_chars": len(query_text), "route": "rag"}
+        detail = {"request_id": event["request_id"], "query_text": self._loggable_text(query_text)}
         timings: Dict[str, int] = {}
         event["timings_ms"] = timings
         t_total = time.perf_counter()
@@ -63,13 +65,13 @@ class RAGService:
             timings["glossary"] = _ms(t)
             event["glossary_mode"] = self.config.glossary_in_search
             event["glossary_matched"] = len(glossary_keys)
-            event["glossary_keys"] = glossary_keys
             event["glossary_meanings"] = sum(
                 len(self.glossary_manager.glossary_dict.get(k, [])) for k in glossary_keys
             )
             logger.debug(f"Search query: {search_query}")
-            if search_query != query_text:
-                event["search_query"] = self._loggable_text(search_query)
+            # Interpreted query: the exact text that was embedded and searched
+            detail["search_query"] = self._loggable_text(search_query)
+            detail["glossary_hints"] = {k: self.glossary_manager.glossary_dict.get(k, []) for k in glossary_keys}
             
             # Generate embedding for query
             stage = "embed"
@@ -84,11 +86,15 @@ class RAGService:
             t = time.perf_counter()
             docs, lookup = self._search_documents(query_embedding, timings, lookup_numbers)
             timings["search_total"] = _ms(t)
-            event["lookup"] = lookup
             lookup_block = self._lookup_block(lookup)
+            event["lookup_requested"] = len(lookup["requested"])
+            event["lookup_found"] = len(lookup["found"])
             event["chunks_retrieved"] = len(docs)
             event["docs_in_context"] = len({d["metadata"].get("source") for d in docs})
-            event["results"] = self._results_summary(docs)
+            detail["doc_numbers_detected"] = lookup["requested"]
+            detail["lookup"] = {"found": lookup["found"], "not_found": lookup["not_found"],
+                                "failed": lookup["failed"], "chunks": lookup["chunks"]}
+            detail["results"] = self._results_summary(docs)
             
             if not docs:
                 event["route"] = "no_results"
@@ -124,6 +130,8 @@ class RAGService:
         finally:
             timings["total"] = _ms(t_total)
             log_event("rag_query", **event)
+            detail["route"] = event["route"]
+            log_event("rag_query_detail", **detail)
     
     def _loggable_text(self, text: str) -> str:
         """Question text for analytics: full (max 2000 chars) when LOG_QUERY_TEXT=full, else first 100."""
@@ -132,22 +140,26 @@ class RAGService:
     @staticmethod
     def _results_summary(docs: List[Dict[str, Any]], limit: int = 20) -> List[Dict[str, Any]]:
         """What the database search returned, one entry per document in rank order:
-        document number, file name, pages hit, chunk count and best (lowest) distance."""
+        document number, file name, where it came from (lookup / search), pages hit,
+        chunk count, best (lowest) distance and every chunk distance (lower = closer)."""
         by_doc: Dict[str, Dict[str, Any]] = {}
         for d in docs:
             meta = d["metadata"]
             key = meta.get("source", "Unknown")
             entry = by_doc.setdefault(key, {
                 "doc": meta.get("document_number", ""), "file": key,
-                "pages": [], "chunks": 0, "best_distance": None,
+                "found_by": "lookup" if d.get("from_lookup") else "search",
+                "pages": [], "chunks": 0, "best_distance": None, "distances": [],
             })
             entry["chunks"] += 1
             page = meta.get("page_label", meta.get("page"))
             if page is not None and page not in entry["pages"]:
                 entry["pages"].append(page)
             dist = d.get("distance")
-            if dist is not None and (entry["best_distance"] is None or dist < entry["best_distance"]):
-                entry["best_distance"] = round(dist, 4)
+            if dist is not None:
+                entry["distances"].append(round(dist, 4))
+                if entry["best_distance"] is None or dist < entry["best_distance"]:
+                    entry["best_distance"] = round(dist, 4)
         return list(by_doc.values())[:limit]
 
     def _timed_query(self, timings: Dict[str, int], key: str, *args, **kwargs) -> Dict[str, Any]:
@@ -255,6 +267,7 @@ class RAGService:
                     "page_content": doc_text,
                     "metadata": metadata,
                     "distance": distances[i] if i < len(distances) else None,
+                    "from_lookup": lookup is not None,
                 })
                 if lookup is not None:
                     lookup["chunks"] += 1
