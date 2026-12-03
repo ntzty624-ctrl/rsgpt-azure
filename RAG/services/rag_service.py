@@ -1,6 +1,8 @@
+import html
 import logging
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from typing import Dict, List, Any
 from ..config import Config
 from ..utils.glossary import GlossaryManager
@@ -9,6 +11,7 @@ from ..clients.openai_client import OpenAIClient
 from ..clients.chromadb_client import ChromaDBClient
 from ..prompts import PROMPT_TEMPLATE
 from ..utils.analytics import log_event
+from ..utils.doc_numbers import find_document_numbers
 
 logger = logging.getLogger(__name__)
 
@@ -74,18 +77,22 @@ class RAGService:
             query_embedding = self.openai_client.generate_embedding(search_query)
             timings["embed"] = _ms(t)
             
-            # Search for relevant documents
+            # Search for relevant documents. If the question names a document
+            # (e.g. T-ST-AM-5320, with or without dashes) it is looked up at the same time.
             stage = "search"
+            lookup_numbers = find_document_numbers(query_text)
             t = time.perf_counter()
-            docs = self._search_documents(query_embedding, timings)
+            docs, lookup = self._search_documents(query_embedding, timings, lookup_numbers)
             timings["search_total"] = _ms(t)
+            event["lookup"] = lookup
+            lookup_block = self._lookup_block(lookup)
             event["chunks_retrieved"] = len(docs)
             event["docs_in_context"] = len({d["metadata"].get("source") for d in docs})
             event["results"] = self._results_summary(docs)
             
             if not docs:
                 event["route"] = "no_results"
-                return "No relevant documents found."
+                return f"{lookup_block}No relevant documents found."
             
             # Generate response
             stage = "llm"
@@ -104,6 +111,8 @@ class RAGService:
             
             # Add SharePoint links
             final_response = self.document_linker.add_links_to_response(response_text, doc_metadata)
+            if lookup_block:
+                final_response = f"{lookup_block}**Other results:**\n\n{final_response}"
             
             return final_response
             
@@ -141,34 +150,101 @@ class RAGService:
                 entry["best_distance"] = round(dist, 4)
         return list(by_doc.values())[:limit]
 
-    def _search_documents(self, query_embedding: List[float], timings: Dict[str, int] = None) -> List[Dict[str, Any]]:
+    def _timed_query(self, timings: Dict[str, int], key: str, *args, **kwargs) -> Dict[str, Any]:
+        t = time.perf_counter()
+        try:
+            return self.chromadb_client.query_collection(*args, **kwargs)
+        finally:
+            timings[key] = _ms(t)
+
+    def _lookup_documents(self, query_embedding: List[float], timings: Dict[str, int],
+                          numbers: List[str]) -> Dict[str, Any]:
+        """Best-matching chunks inside the named documents. Never fails the request."""
+        try:
+            return self._timed_query(
+                timings, "doc_number_search", query_embedding,
+                n_results=self.config.doc_number_n_results,
+                where={"$and": [{"document_number": {"$in": numbers}}, {"active": True}]},
+            )
+        except Exception as e:
+            logger.warning(f"Document lookup failed: {e}", exc_info=True)
+            return {"failed": True}
+
+    def _lookup_block(self, lookup: Dict[str, Any]) -> str:
+        """'Looked for "X": found <link> / not found' lines, built from metadata (not the model)."""
+        if not lookup.get("requested"):
+            return ""
+        lines = ["**Document lookup:**"]
+        for number in lookup["requested"]:
+            hit = lookup["found"].get(number)
+            if lookup.get("failed"):
+                status = "lookup unavailable, see results below"
+            elif hit:
+                name = html.escape(hit["file"] or number)
+                status = (f'found <a href="{html.escape(hit["url"], quote=True)}" target="_blank">{name}</a>'
+                          if hit["url"] else f"found {name}")
+            else:
+                status = "not found in the document library"
+            lines.append(f'- Looked for "{html.escape(number)}": {status}')
+        return "\n".join(lines) + "\n\n"
+
+    def _search_documents(self, query_embedding: List[float], timings: Dict[str, int] = None,
+                          lookup_numbers: List[str] = None):
         """
         Args:
             query_embedding: Query embedding vector
             timings: Dict to record search timings into (optional)
+            lookup_numbers: Document numbers named in the query, looked up at the same time (optional)
         Returns:
-            List of document dictionaries with content and metadata
+            (docs, lookup): document dictionaries (looked-up documents first, then the
+            normal search), and {"requested", "found", "not_found", "chunks"} for the lookup
         """
+        timings = timings if timings is not None else {}
+        lookup_numbers = lookup_numbers or []
+
         # Overfetch without a where filter: metadata filtering in ChromaDB
         # scans the whole collection per query (DR-200). Inactive chunks are
         # filtered here instead, then results are trimmed to n_results.
-        t = time.perf_counter()
-        results = self.chromadb_client.query_collection(
-            query_embedding,
-            n_results=self.config.n_results * 2
-        )
-        if timings is not None:
-            timings["semantic_search"] = _ms(t)
+        # The document lookup (filtered) runs in parallel, so it only adds time
+        # if it is slower than the normal search.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            semantic_future = pool.submit(
+                self._timed_query, timings, "semantic_search",
+                query_embedding, n_results=self.config.n_results * 2
+            )
+            lookup_future = (pool.submit(self._lookup_documents, query_embedding, timings, lookup_numbers)
+                             if lookup_numbers else None)
+            results = semantic_future.result()
+            lookup_results = lookup_future.result() if lookup_future else {}
 
+        lookup = {"requested": lookup_numbers, "found": {}, "not_found": [], "chunks": 0,
+                  "failed": bool(lookup_results.get("failed"))}
+        docs = []
+        seen_ids = set()
+        for source_results in (lookup_results, results):
+            if not source_results.get("documents"):
+                continue
+            from_lookup = source_results is lookup_results
+            docs.extend(self._collect(source_results, seen_ids, len(docs), lookup if from_lookup else None))
+        if not lookup["failed"]:
+            lookup["not_found"] = [n for n in lookup_numbers if n not in lookup["found"]]
+        logger.info(f"Found {len(docs)} relevant documents ({lookup['chunks']} from document lookup)")
+        return docs, lookup
+
+    def _collect(self, results: Dict[str, Any], seen_ids: set, already: int, lookup: Dict[str, Any] = None):
+        """Turn a Chroma result into document dictionaries (skipping inactive and duplicate chunks)."""
         docs = []
         distances = (results.get("distances") or [[]])[0]
         if results.get("documents"):
             for i, doc_text in enumerate(results["documents"][0]):
+                if already + len(docs) >= self.config.n_results:
+                    break
                 metadata = results["metadatas"][0][i]
                 doc_id = results["ids"][0][i]
 
-                if not metadata.get("active", True):
+                if doc_id in seen_ids or not metadata.get("active", True):
                     continue
+                seen_ids.add(doc_id)
 
                 if metadata.get("file_name"):
                     metadata["source"] = metadata["file_name"]
@@ -180,11 +256,14 @@ class RAGService:
                     "metadata": metadata,
                     "distance": distances[i] if i < len(distances) else None,
                 })
+                if lookup is not None:
+                    lookup["chunks"] += 1
+                    number = metadata.get("document_number", "")
+                    lookup["found"].setdefault(number, {
+                        "file": metadata.get("file_name", ""),
+                        "url": metadata.get("sharepoint_item_url", ""),
+                    })
 
-                if len(docs) >= self.config.n_results:
-                    break
-        
-        logger.info(f"Found {len(docs)} relevant documents")
         return docs
     
     def _generate_response(self, docs: List[Dict], query: str, glossary_keys: List[str] = None):
